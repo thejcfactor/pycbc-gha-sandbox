@@ -362,6 +362,15 @@ jobs:
         if: runner.os != 'Windows'
         run: bash "$CORE/tasks.sh" wheel
 
+      # Static boringssl's x64 assembly needs nasm, and the runner image has none.
+      # tasks.ps1 checks for it, falling back to the installer's default directory.
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build wheel (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
