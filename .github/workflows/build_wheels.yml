@@ -367,6 +367,24 @@ jobs:
         shell: pwsh
         run: '& "$env:CORE/tasks.ps1" wheel'
 
+      # Fetched by name, not from the manifest: it only runs once something has gone wrong.
+      - name: Windows toolchain diagnostics
+        if: failure() && runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $base = "https://raw.githubusercontent.com/$env:CBCI_REPO/$env:CBCI_REF/$env:CBCI_PATH"
+          $diag = Join-Path $env:RUNNER_TEMP 'windows-toolchain-diag.ps1'
+          curl.exe -fsSL "$base/windows-toolchain-diag.ps1" -o $diag
+          if ($LASTEXITCODE -ne 0) { Write-Host "could not fetch windows-toolchain-diag.ps1"; exit 0 }
+          & $diag
+        env:
+          CBCI_REPO: ${{ inputs.cbci_repo }}
+          CBCI_REF: ${{ inputs.cbci_ref }}
+          CBCI_PATH: ${{ inputs.cbci_path }}
+          CBCI_DIAG_CONTEXT: cibuildwheel build failed (no vcvarsall; CMake picks the instance)
+          CBCI_DIAG_NODE: ${{ runner.name }}
+
       # The stripped wheel's .gnu_debuglink must name a .debug companion that exists.
       - name: Check debuglink
         if: runner.os == 'Linux'
@@ -394,9 +412,10 @@ jobs:
           retention-days: ${{ env.RETENTION_DAYS }}
           if-no-files-found: error
 
-      # Off unless build.archive_debug_symbols says so (see config_override).
+      # Off unless build.archive_debug_symbols says so (see config_override). A Windows
+      # release keeps its .pdb regardless: rebuilding cannot reproduce its signature.
       - name: Upload debug artifacts
-        if: ${{ matrix.archive_debug }}
+        if: ${{ matrix.archive_debug || (runner.os == 'Windows' && inputs.is_release) }}
         uses: actions/upload-artifact@v7
         with:
           name: debug-${{ matrix.artifact }}
