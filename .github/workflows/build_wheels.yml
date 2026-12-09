@@ -1,7 +1,7 @@
 name: build_wheels
 
 # Full build matrix: core -> plan -> lint -> sdist -> wheels -> validate, with every cell
-# taken from `gha.py matrices`.
+# taken from `gha.py matrices`. Dispatched on its own, or called by tests.yml.
 
 on:
   workflow_dispatch:
@@ -72,11 +72,87 @@ on:
         default: false
         type: boolean
 
+
+  # tests.yml calls this so the tests run against this run's wheels. Same inputs as
+  # dispatch; a caller gets these defaults for anything it leaves out.
+  workflow_call:
+    inputs:
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "master"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "python/ci_scripts_v2"
+        type: string
+      sdk_ref:
+        description: "SDK ref to build (branch/tag/sha), e.g. release46. Blank = the dispatch ref."
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Narrow to these platforms (linux, alpine, macos, windows). Blank = config."
+        required: false
+        default: ""
+        type: string
+      arches:
+        description: "Narrow to these arches (x86_64, arm64). Blank = config."
+        required: false
+        default: ""
+        type: string
+      python_versions:
+        description: "Narrow to these pythons, e.g. 3.10,3.14. Blank = config."
+        required: false
+        default: ""
+        type: string
+      install_types:
+        description: "Validate installs: wheel, sdist or both. sdist compiles in every validate cell."
+        required: false
+        default: "wheel"
+        type: string
+      kv_smoke:
+        description: "Validate also round-trips a document against GoCAVES."
+        required: false
+        default: false
+        type: boolean
+      is_release:
+        description: "Release build (CBCI_IS_RELEASE): release version stamp, long artifact retention."
+        required: false
+        default: false
+        type: boolean
+      custom_image:
+        description: "Build the couchbase linux images first (matches Jenkins). Off uses the stock pypa images."
+        required: false
+        default: true
+        type: boolean
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+      verbose:
+        description: "Verbose compiler/CMake output."
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      sdk_sha:
+        description: "The SDK commit every job built."
+        value: ${{ jobs.plan.outputs.sdk_sha }}
 permissions:
   contents: read
 
+# github.workflow is the caller's name when called, so a dispatched build_wheels never
+# cancels the build a tests.yml run is waiting on.
 concurrency:
-  group: build_wheels-${{ github.ref }}-${{ inputs.sdk_ref }}
+  group: ${{ github.workflow }}-build_wheels-${{ github.ref }}-${{ inputs.sdk_ref }}
   cancel-in-progress: true
 
 env:
@@ -172,6 +248,8 @@ jobs:
           sha=$(git -C sdk rev-parse HEAD)
           echo "SDK ${SDK_REF:-$GITHUB_REF_NAME} -> ${sha}"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          # Travels with the plan, so tests.yml can test this run's wheels from a later run.
+          echo "${sha}" > sdk_sha
         env:
           SDK_REF: ${{ inputs.sdk_ref }}
 
@@ -205,7 +283,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: plan
-          path: matrices.json
+          path: |
+            matrices.json
+            sdk_sha
           retention-days: ${{ env.RETENTION_DAYS }}
 
   lint:

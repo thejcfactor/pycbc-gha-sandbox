@@ -1,0 +1,262 @@
+name: tests
+
+# Mock tests against built wheels: build_wheels -> plan -> test. Given wheels_run_id, the
+# build is skipped and that run's wheels, plan and SDK sha are tested instead (the release
+# flow: build once, then test the exact artifacts that will ship).
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      wheels_run_id:
+        description: "Test this run's wheels instead of building. Blank = build now."
+        required: false
+        default: ""
+        type: string
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "python-gha-migration"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "python/ci_scripts_v2"
+        type: string
+      sdk_ref:
+        description: "SDK ref to build and test (branch/tag/sha). Blank = the dispatch ref. Ignored with wheels_run_id."
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Narrow to these platforms (linux, alpine, macos, windows). Blank = config."
+        required: false
+        default: ""
+        type: string
+      arches:
+        description: "Narrow to these arches (x86_64, arm64). Blank = config."
+        required: false
+        default: ""
+        type: string
+      python_versions:
+        description: "Narrow to these pythons, e.g. 3.10,3.14. Blank = config."
+        required: false
+        default: ""
+        type: string
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  # Downloading another run's artifacts (wheels_run_id) goes through the API.
+  actions: read
+
+concurrency:
+  group: tests-${{ github.ref }}-${{ inputs.wheels_run_id }}-${{ inputs.sdk_ref }}
+  cancel-in-progress: true
+
+env:
+  CBCI_PROJECT_TYPE: OPERATIONAL
+  CORE: ${{ github.workspace }}/core
+  SDK: ${{ github.workspace }}/sdk
+  CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+  CBCI_DEFAULT_PYTHON: "3.11"
+  # inputs.* is empty on pull_request, so every core input carries its fallback here.
+  CBCI_REPO: ${{ inputs.cbci_repo || 'couchbaselabs/sdkbuild-jenkinsfiles' }}
+  CBCI_REF: ${{ inputs.cbci_ref || 'python-gha-migration' }}
+  CBCI_PATH: ${{ inputs.cbci_path || 'python/ci_scripts_v2' }}
+  CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+  CBCI_TEST_CLUSTER: mock
+  # The run whose artifacts are tested: the given one, or this one after build_wheels.
+  WHEELS_RUN_ID: ${{ inputs.wheels_run_id || github.run_id }}
+
+jobs:
+  build:
+    name: build_wheels
+    if: ${{ !inputs.wheels_run_id }}
+    uses: ./.github/workflows/build_wheels.yml
+    with:
+      cbci_repo: ${{ inputs.cbci_repo || 'couchbaselabs/sdkbuild-jenkinsfiles' }}
+      cbci_ref: ${{ inputs.cbci_ref || 'python-gha-migration' }}
+      cbci_path: ${{ inputs.cbci_path || 'python/ci_scripts_v2' }}
+      sdk_ref: ${{ inputs.sdk_ref }}
+      platforms: ${{ inputs.platforms }}
+      arches: ${{ inputs.arches }}
+      python_versions: ${{ inputs.python_versions }}
+      install_types: wheel
+      config_override: ${{ inputs.config_override }}
+
+  # Its own core and its own artifact name: build_wheels already put a cbci-core in this
+  # run, and a wheels_run_id run's core may have expired before its wheels.
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    needs: build
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) }}
+    outputs:
+      test_matrix: ${{ steps.matrix.outputs.test_matrix }}
+      has_test: ${{ steps.matrix.outputs.has_test }}
+      sdk_sha: ${{ steps.matrix.outputs.sdk_sha }}
+    steps:
+      - name: Stage CI core
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${CBCI_REPO}/${CBCI_REF}/${CBCI_PATH}"
+          echo "CI core from ${base}"
+          curl -fsSL "${base}/bootstrap.sh" -o "${RUNNER_TEMP}/bootstrap.sh"
+          CBCI_BASE_URL="$base" CBCI_DEST="$CORE" bash "${RUNNER_TEMP}/bootstrap.sh"
+
+      - name: Record core digests
+        working-directory: core
+        run: |
+          set -euo pipefail
+          sha256sum ./* > "${RUNNER_TEMP}/SHA256SUMS"
+          mv "${RUNNER_TEMP}/SHA256SUMS" SHA256SUMS
+
+      - name: Upload core
+        uses: actions/upload-artifact@v7
+        with:
+          name: cbci-core-tests
+          path: core/
+          retention-days: 3
+
+      # The plan the wheels were built from, so the test cells name artifacts that exist.
+      - name: Download plan
+        uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Test matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          jq . plan/matrices.json
+          # Runs from before test_wheel existed: its cells are the validate cells.
+          stage=$(jq -c '.test_wheel // .validate_wheel' plan/matrices.json)
+          sha=$(cat plan/sdk_sha 2>/dev/null || true)
+          if [[ -z "${sha}" ]]; then
+            echo "::error::run ${WHEELS_RUN_ID} has no sdk_sha in its plan artifact; rebuild it with the current build_wheels"
+            exit 1
+          fi
+          echo "testing run ${WHEELS_RUN_ID}, SDK ${sha}"
+          {
+            echo "test_matrix=$(jq -c '{include: [.include[] | select(.install_type == "wheel")]}' <<<"${stage}")"
+            echo "has_test=$(jq -c '[.include[] | select(.install_type == "wheel")] | length > 0' <<<"${stage}")"
+            echo "sdk_sha=${sha}"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: test ${{ matrix.platform }} ${{ matrix.arch }} py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.has_test == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.test_matrix) }}
+    env:
+      CBCI_INSTALL_TYPE: wheel
+      CBCI_PYTHON_VERSION: ${{ matrix.python }}
+      CBCI_JUNIT_DIR: ${{ github.workspace }}/junit
+      CBCI_LOG_FILE: ${{ github.workspace }}/logs/test.log
+      CELL: ${{ matrix.platform }}-${{ matrix.libc || 'none' }}-${{ matrix.arch }}-${{ matrix.python }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core-tests
+          path: core
+
+      - name: Verify core digests
+        shell: bash
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - name: Enable core scripts
+        if: runner.os != 'Windows'
+        run: chmod +x "$CORE/tasks.sh"
+
+      # The test tree is built from this checkout, so it must be the commit the wheel was.
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.wheel_artifact }}
+          path: sdk/wheelhouse/dist
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-python@v7
+        if: ${{ matrix.platform != 'alpine' }}
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+
+      - name: Install engine deps
+        if: ${{ matrix.platform != 'alpine' }}
+        run: python -m pip install --upgrade pip pyyaml
+
+      - name: Test
+        if: ${{ matrix.platform != 'alpine' && runner.os != 'Windows' }}
+        run: bash "$CORE/tasks.sh" test
+
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& "$env:CORE/tasks.ps1" test'
+
+      # Same container as validate (alpine): no musl runner.
+      - name: Test (alpine)
+        if: ${{ matrix.platform == 'alpine' }}
+        run: |
+          set -euo pipefail
+          pass=()
+          for v in CORE CBCI_PROJECT_TYPE CBCI_PROJECT_ROOT CBCI_DEFAULT_PYTHON \
+                   CBCI_CONFIG_OVERRIDE CBCI_TEST_CLUSTER CBCI_INSTALL_TYPE \
+                   CBCI_PYTHON_VERSION CBCI_JUNIT_DIR CBCI_LOG_FILE; do
+            pass+=(-e "$v")
+          done
+          docker run --rm "${pass[@]}" -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" "python:${PY}-alpine" sh -euc '
+              apk add --no-cache bash coreutils findutils curl git >/dev/null
+              git config --global --add safe.directory "*"
+              python -m pip install --root-user-action=ignore --upgrade pip pyyaml >/dev/null
+              bash "$CORE/tasks.sh" test
+            '
+        env:
+          PY: ${{ matrix.python }}
+
+      - name: Upload junit
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-${{ env.CELL }}
+          path: junit/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-test-${{ env.CELL }}
+          path: logs/
+          retention-days: 3
+          if-no-files-found: warn
