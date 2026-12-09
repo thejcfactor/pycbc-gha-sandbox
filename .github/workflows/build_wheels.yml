@@ -21,6 +21,11 @@ on:
         required: false
         default: "python/ci_scripts_v2"
         type: string
+      sdk_ref:
+        description: "SDK ref to build (branch/tag/sha), e.g. release46. Blank = the dispatch ref."
+        required: false
+        default: ""
+        type: string
       platforms:
         description: "Narrow to these platforms (linux, alpine, macos, windows). Blank = config."
         required: false
@@ -71,7 +76,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build_wheels-${{ github.ref }}
+  group: build_wheels-${{ github.ref }}-${{ inputs.sdk_ref }}
   cancel-in-progress: true
 
 env:
@@ -133,6 +138,7 @@ jobs:
       build_matrix: ${{ steps.matrix.outputs.build_matrix }}
       has_build: ${{ steps.matrix.outputs.has_build }}
       validate_matrix: ${{ steps.matrix.outputs.validate_matrix }}
+      sdk_sha: ${{ steps.sdk.outputs.sha }}
       has_validate: ${{ steps.matrix.outputs.has_validate }}
     steps:
       - name: Download CI core
@@ -154,8 +160,20 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: sdk
+          ref: ${{ inputs.sdk_ref }}
           fetch-depth: 0
           persist-credentials: false
+
+      # One sha for every later job, so a branch that moves mid-run cannot split the build.
+      - name: Resolve SDK sha
+        id: sdk
+        run: |
+          set -euo pipefail
+          sha=$(git -C sdk rev-parse HEAD)
+          echo "SDK ${SDK_REF:-$GITHUB_REF_NAME} -> ${sha}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+        env:
+          SDK_REF: ${{ inputs.sdk_ref }}
 
       - uses: actions/setup-python@v7
         with:
@@ -193,7 +211,7 @@ jobs:
   lint:
     name: lint
     runs-on: ubuntu-24.04
-    needs: core
+    needs: [core, plan]
     steps:
       - name: Download CI core
         uses: actions/download-artifact@v8
@@ -212,6 +230,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -240,7 +259,7 @@ jobs:
   sdist:
     name: sdist
     runs-on: ubuntu-24.04
-    needs: [core, lint]
+    needs: [core, plan, lint]
     steps:
       - name: Download CI core
         uses: actions/download-artifact@v8
@@ -260,6 +279,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
@@ -330,6 +350,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -478,6 +499,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
           fetch-depth: 0
           persist-credentials: false
 
