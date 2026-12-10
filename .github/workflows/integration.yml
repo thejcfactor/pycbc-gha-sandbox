@@ -364,6 +364,16 @@ jobs:
         if: ${{ always() && env.CBDC_ID != '' }}
         run: cbdinocluster -v remove "${CBDC_ID}"
 
+      # Counts and failed tests for the run summary page; the junit artifact has the rest.
+      - name: Test summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          TITLE: ${{ matrix.test_api }} ${{ matrix.server }} (${{ matrix.server_version }}) py${{ matrix.python }}
+        run: |
+          py=python3; [[ "${RUNNER_OS}" == "Windows" ]] && py=python
+          "${py}" "$CORE/gha.py" junit-summary junit --title "${TITLE}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload junit
         if: always()
         uses: actions/upload-artifact@v7

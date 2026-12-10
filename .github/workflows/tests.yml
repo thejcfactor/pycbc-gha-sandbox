@@ -299,6 +299,16 @@ jobs:
         env:
           PY: ${{ matrix.python }}
 
+      # Counts and failed tests for the run summary page; the junit artifact has the rest.
+      - name: Test summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          TITLE: ${{ matrix.test_api }} ${{ matrix.platform }} ${{ matrix.arch }} py${{ matrix.python }}
+        run: |
+          py=python3; [[ "${RUNNER_OS}" == "Windows" ]] && py=python
+          "${py}" "$CORE/gha.py" junit-summary junit --title "${TITLE}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload junit
         if: always()
         uses: actions/upload-artifact@v7
