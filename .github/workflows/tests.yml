@@ -2,10 +2,13 @@ name: tests
 
 # Mock tests against built wheels: build_wheels -> plan -> test. Given wheels_run_id, the
 # build is skipped and that run's wheels, plan and SDK sha are tested instead (the release
-# flow: build once, then test the exact artifacts that will ship).
+# flow: build once, then test the exact artifacts that will ship). The nightly schedule
+# builds the full config matrix and runs the day's API (test.schedule) on every cell.
 
 on:
   pull_request:
+  schedule:
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
       wheels_run_id:
@@ -66,7 +69,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: tests-${{ github.ref }}-${{ inputs.wheels_run_id }}-${{ inputs.sdk_ref }}-${{ inputs.test_api }}
+  group: tests-${{ github.event_name }}-${{ github.ref }}-${{ inputs.wheels_run_id }}-${{ inputs.sdk_ref }}-${{ inputs.test_api }}
   cancel-in-progress: true
 
 env:
@@ -175,7 +178,8 @@ jobs:
       - name: Test matrix
         id: matrix
         env:
-          TEST_API: ${{ inputs.test_api }}
+          # inputs.* is empty on pull_request and schedule.
+          TEST_API: ${{ inputs.test_api || (github.event_name == 'schedule' && 'scheduled' || 'auto') }}
           SDK_SHA: ${{ steps.sha.outputs.sdk_sha }}
         run: |
           set -euo pipefail
