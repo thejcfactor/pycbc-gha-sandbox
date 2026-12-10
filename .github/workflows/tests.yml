@@ -181,10 +181,30 @@ jobs:
           # inputs.* is empty on pull_request and schedule.
           TEST_API: ${{ inputs.test_api || (github.event_name == 'schedule' && 'scheduled' || 'auto') }}
           SDK_SHA: ${{ steps.sha.outputs.sdk_sha }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          CORE_SRC: ${{ env.CBCI_REPO }}@${{ env.CBCI_REF }}/${{ env.CBCI_PATH }}
         run: |
           set -euo pipefail
           m=$(python "$CORE/gha.py" test-matrix plan/matrices.json --api "${TEST_API}")
           jq -c '.include[] | {platform, arch, python, test_api}' <<<"${m}"
+          {
+            echo "### Plan"
+            echo "#### Run"
+            echo "| setting | value |"
+            echo "| --- | --- |"
+            echo "| trigger | ${GITHUB_EVENT_NAME} by ${GITHUB_ACTOR} on \`${GITHUB_REF_NAME}\` |"
+            echo "| SDK | \`${SDK_SHA}\` |"
+            echo "| CI core | \`${CORE_SRC}\` |"
+            echo "| wheels | run ${WHEELS_RUN_ID} |"
+            echo "| test API | \`${TEST_API}\` |"
+            jq -r 'to_entries[] | select(.value != "" and .value != null and .value != false)
+              | "| input `\(.key)` | \(.value | tostring | gsub("\\s*\n\\s*"; "; ")) |"' <<<"${INPUTS_JSON}"
+            echo
+            echo "#### Test ($(jq '.include | length' <<<"${m}") cells)"
+            echo "| api | platform | libc | arch | python |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '.include[] | "| \(.test_api) | \(.platform) | \(.libc // "") | \(.arch) | \(.python) |"' <<<"${m}"
+          } >> "$GITHUB_STEP_SUMMARY"
           {
             echo "test_matrix=$(jq -c '{include}' <<<"${m}")"
             echo "has_test=$(jq -c '.has_test' <<<"${m}")"

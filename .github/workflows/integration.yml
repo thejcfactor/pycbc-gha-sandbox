@@ -186,12 +186,30 @@ jobs:
           SERVER_VERSIONS: ${{ inputs.server_versions }}
           PYTHON_VERSIONS: ${{ inputs.python_versions }}
           CBCI_SERVER_CHANNELS: ${{ vars.CBCI_SERVER_CHANNELS }}
+          SDK_SHA: ${{ steps.sha.outputs.sdk_sha }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          CORE_SRC: ${{ env.CBCI_REPO }}@${{ env.CBCI_REF }}/${{ env.CBCI_PATH }}
         run: |
           set -euo pipefail
           m=$(python "$CORE/gha.py" integration-matrix plan/matrices.json --products products.yml \
                 --api "${TEST_API}" --server-versions "${SERVER_VERSIONS}" \
                 --python-versions "${PYTHON_VERSIONS}")
           {
+            echo "### Plan"
+            echo "#### Run"
+            echo "| setting | value |"
+            echo "| --- | --- |"
+            echo "| trigger | ${GITHUB_EVENT_NAME} by ${GITHUB_ACTOR} on \`${GITHUB_REF_NAME}\` |"
+            echo "| SDK | \`${SDK_SHA}\` |"
+            echo "| CI core | \`${CORE_SRC}\` |"
+            echo "| wheels | run ${WHEELS_RUN_ID} |"
+            echo "| test API | \`${TEST_API}\` |"
+            echo "| servers | ${SERVER_VERSIONS:-from ci-config} |"
+            echo "| server channels | ${CBCI_SERVER_CHANNELS:-all} |"
+            jq -r 'to_entries[] | select(.value != "" and .value != null and .value != false)
+              | "| input `\(.key)` | \(.value | tostring | gsub("\\s*\n\\s*"; "; ")) |"' <<<"${INPUTS_JSON}"
+            echo
+            echo "#### Integration ($(jq '.include | length' <<<"${m}") cells)"
             echo "| server | version | api | python |"
             echo "| --- | --- | --- | --- |"
             jq -r '.include[] | "| \(.server) | \(.server_version) | \(.test_api) | \(.python) |"' <<<"${m}"

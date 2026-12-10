@@ -268,10 +268,40 @@ jobs:
 
       - name: Build matrices
         id: matrix
+        env:
+          SDK_REF: ${{ inputs.sdk_ref }}
+          SDK_SHA: ${{ steps.sdk.outputs.sha }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          CORE_SRC: ${{ inputs.cbci_repo }}@${{ inputs.cbci_ref }}/${{ inputs.cbci_path }}
         run: |
           set -euo pipefail
           python "$CORE/gha.py" matrices > matrices.json
           jq . matrices.json
+          {
+            echo "### Plan"
+            echo "#### Run"
+            echo "| setting | value |"
+            echo "| --- | --- |"
+            echo "| trigger | ${GITHUB_EVENT_NAME} by ${GITHUB_ACTOR} on \`${GITHUB_REF_NAME}\` |"
+            echo "| SDK | \`${SDK_SHA}\` |"
+            echo "| CI core | \`${CORE_SRC}\` |"
+            jq -r 'to_entries[] | select(.value != "" and .value != null and .value != false)
+              | "| input `\(.key)` | \(.value | tostring | gsub("\\s*\n\\s*"; "; ")) |"' <<<"${INPUTS_JSON}"
+            echo
+            echo "#### Build ($(jq '.build_wheel.include | length' matrices.json) wheels)"
+            echo "| platform | libc | arch | python | runner |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '.build_wheel.include[]
+              | "| \(.platform) | \(.libc // "") | \(.arch)"
+              + " | \(if .abi3 then "abi3 (cp\(.build_python)+)" else .python end)"
+              + " | \(.os) |"' matrices.json
+            echo
+            echo "#### Validate ($(jq '.validate_wheel.include | length' matrices.json) cells)"
+            echo "| platform | libc | arch | python | install |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '.validate_wheel.include[]
+              | "| \(.platform) | \(.libc // "") | \(.arch) | \(.python) | \(.install_type) |"' matrices.json
+          } >> "$GITHUB_STEP_SUMMARY"
           {
             echo "build_matrix=$(jq -c '{include: .build_wheel.include}' matrices.json)"
             echo "has_build=$(jq -c '.build_wheel.has_build_wheel' matrices.json)"
