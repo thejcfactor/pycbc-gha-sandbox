@@ -1,0 +1,365 @@
+name: integration
+
+# Real-cluster tests against a built wheel: build_wheels (linux x86_64) -> plan -> test. Each
+# test cell runs one server version on its own cbdinocluster on the runner's docker. Server
+# versions are ci-config's test.integration.server_versions (cb-alias names, resolved through
+# cb-alias' products.yml); the server_versions input replaces them for one run. The
+# CBCI_SERVER_CHANNELS repository variable (e.g. `release`) keeps only those channels from
+# the config, for a repository that cannot pull ghcr.io/cb-vanilla. Given wheels_run_id, the
+# build is skipped and that run's wheel, plan and SDK sha are tested instead.
+
+on:
+  schedule:
+    - cron: "43 7 * * *"
+  workflow_dispatch:
+    inputs:
+      server_versions:
+        description: "Aliases or exact versions, e.g. 8.0-stable or 8.0.4-6410,8.0.4. Blank = config."
+        required: false
+        default: ""
+        type: string
+      test_api:
+        description: "auto = couchbase on every server, plus acouchbase/txcouchbase on the newest (4.7+ test tree). Or scheduled, all, or one API."
+        required: false
+        default: "auto"
+        type: choice
+        options: [auto, scheduled, all, couchbase, acouchbase, txcouchbase]
+      python_versions:
+        description: "Pythons to test, e.g. 3.11,3.15. Blank = the oldest or newest at random."
+        required: false
+        default: ""
+        type: string
+      wheels_run_id:
+        description: "Test this run's wheel instead of building. Blank = build now."
+        required: false
+        default: ""
+        type: string
+      sdk_ref:
+        description: "SDK ref to build and test (branch/tag/sha). Blank = the dispatch ref. Ignored with wheels_run_id."
+        required: false
+        default: ""
+        type: string
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "python-gha-migration"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "python/ci_scripts_v2"
+        type: string
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  # Downloading another run's artifacts (wheels_run_id) goes through the API.
+  actions: read
+  # cbdinocluster pulls non-GA server images from ghcr.io/cb-vanilla.
+  packages: read
+
+concurrency:
+  group: integration-${{ github.event_name }}-${{ github.ref }}-${{ inputs.wheels_run_id }}-${{ inputs.sdk_ref }}-${{ inputs.test_api }}-${{ inputs.server_versions }}
+  cancel-in-progress: true
+
+env:
+  CBCI_PROJECT_TYPE: OPERATIONAL
+  CORE: ${{ github.workspace }}/core
+  SDK: ${{ github.workspace }}/sdk
+  CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+  CBCI_DEFAULT_PYTHON: "3.11"
+  # inputs.* is empty on schedule, so every core input carries its fallback here.
+  CBCI_REPO: ${{ inputs.cbci_repo || 'couchbaselabs/sdkbuild-jenkinsfiles' }}
+  CBCI_REF: ${{ inputs.cbci_ref || 'python-gha-migration' }}
+  CBCI_PATH: ${{ inputs.cbci_path || 'python/ci_scripts_v2' }}
+  CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+  # The run whose artifacts are tested: the given one, or this one after build_wheels.
+  WHEELS_RUN_ID: ${{ inputs.wheels_run_id || github.run_id }}
+  CBDINO_VERSION: v0.0.132
+
+jobs:
+  build:
+    name: build_wheels
+    if: ${{ !inputs.wheels_run_id }}
+    uses: ./.github/workflows/build_wheels.yml
+    with:
+      cbci_repo: ${{ inputs.cbci_repo || 'couchbaselabs/sdkbuild-jenkinsfiles' }}
+      cbci_ref: ${{ inputs.cbci_ref || 'python-gha-migration' }}
+      cbci_path: ${{ inputs.cbci_path || 'python/ci_scripts_v2' }}
+      sdk_ref: ${{ inputs.sdk_ref }}
+      platforms: linux
+      arches: x86_64
+      python_versions: ${{ inputs.python_versions }}
+      install_types: wheel
+      config_override: ${{ inputs.config_override }}
+
+  # Its own core and its own artifact name: build_wheels already put a cbci-core in this
+  # run, and a wheels_run_id run's core may have expired before its wheels.
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    needs: build
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) }}
+    outputs:
+      test_matrix: ${{ steps.matrix.outputs.test_matrix }}
+      has_test: ${{ steps.matrix.outputs.has_test }}
+      sdk_sha: ${{ steps.sha.outputs.sdk_sha }}
+    steps:
+      - name: Stage CI core
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${CBCI_REPO}/${CBCI_REF}/${CBCI_PATH}"
+          echo "CI core from ${base}"
+          curl -fsSL "${base}/bootstrap.sh" -o "${RUNNER_TEMP}/bootstrap.sh"
+          CBCI_BASE_URL="$base" CBCI_DEST="$CORE" bash "${RUNNER_TEMP}/bootstrap.sh"
+
+      - name: Record core digests
+        working-directory: core
+        run: |
+          set -euo pipefail
+          sha256sum ./* > "${RUNNER_TEMP}/SHA256SUMS"
+          mv "${RUNNER_TEMP}/SHA256SUMS" SHA256SUMS
+
+      - name: Upload core
+        uses: actions/upload-artifact@v7
+        with:
+          name: cbci-core-integration
+          path: core/
+          retention-days: 3
+
+      # The plan the wheel was built from, so the test cells name an artifact that exists.
+      - name: Download plan
+        uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: SDK sha
+        id: sha
+        run: |
+          set -euo pipefail
+          sha=$(cat plan/sdk_sha 2>/dev/null || true)
+          if [[ -z "${sha}" ]]; then
+            echo "::error::run ${WHEELS_RUN_ID} has no sdk_sha in its plan artifact; rebuild it with the current build_wheels"
+            exit 1
+          fi
+          echo "testing run ${WHEELS_RUN_ID}, SDK ${sha}"
+          echo "sdk_sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      # Which APIs and options run depends on the test tree the wheel was built from.
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ steps.sha.outputs.sdk_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.CBCI_DEFAULT_PYTHON }}
+
+      - name: Install engine deps
+        run: python -m pip install --upgrade pip pyyaml
+
+      # cb-alias maps <minor>-<channel> to the version the SDK teams currently test, so it is
+      # read at its head on every run.
+      - name: Fetch cb-alias
+        run: curl -fsSL https://raw.githubusercontent.com/couchbaselabs/cb-alias/master/products.yml -o products.yml
+
+      - name: Test matrix
+        id: matrix
+        env:
+          # inputs.* is empty on schedule.
+          TEST_API: ${{ inputs.test_api || (github.event_name == 'schedule' && 'scheduled' || 'auto') }}
+          SERVER_VERSIONS: ${{ inputs.server_versions }}
+          PYTHON_VERSIONS: ${{ inputs.python_versions }}
+          CBCI_SERVER_CHANNELS: ${{ vars.CBCI_SERVER_CHANNELS }}
+        run: |
+          set -euo pipefail
+          m=$(python "$CORE/gha.py" integration-matrix plan/matrices.json --products products.yml \
+                --api "${TEST_API}" --server-versions "${SERVER_VERSIONS}" \
+                --python-versions "${PYTHON_VERSIONS}")
+          {
+            echo "| server | version | api | python |"
+            echo "| --- | --- | --- | --- |"
+            jq -r '.include[] | "| \(.server) | \(.server_version) | \(.test_api) | \(.python) |"' <<<"${m}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "test_matrix=$(jq -c '{include}' <<<"${m}")"
+            echo "has_test=$(jq -c '.has_test' <<<"${m}")"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: test ${{ matrix.test_api }} ${{ matrix.server }} py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.has_test == 'true' }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.test_matrix) }}
+    env:
+      CBCI_INSTALL_TYPE: wheel
+      CBCI_PYTHON_VERSION: ${{ matrix.python }}
+      CBCI_TEST_API: ${{ matrix.test_api }}
+      CBCI_TEST_CLUSTER: realserver
+      CBCI_TEST_STAGE: integration
+      CBCI_JUNIT_DIR: ${{ github.workspace }}/junit
+      CBCI_LOG_FILE: ${{ github.workspace }}/logs/test.log
+      CELL: ${{ matrix.test_api }}-${{ matrix.server_version }}-${{ matrix.python }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core-integration
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - name: Enable core scripts
+        run: chmod +x "$CORE/tasks.sh"
+
+      # The test tree is built from this checkout, so it must be the commit the wheel was.
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.wheel_artifact }}
+          path: sdk/wheelhouse/dist
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+
+      - name: Install engine deps
+        run: python -m pip install --upgrade pip pyyaml
+
+      - name: Install cbdinocluster
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/bin"
+          wget -nv -O "$HOME/bin/cbdinocluster" \
+            "https://github.com/couchbaselabs/cbdinocluster/releases/download/${CBDINO_VERSION}/cbdinocluster-linux-amd64"
+          chmod +x "$HOME/bin/cbdinocluster"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      # The token logs docker in to ghcr.io for non-GA images. CBCI_GHCR_TOKEN is for a
+      # repository whose own token cannot read ghcr.io/cb-vanilla.
+      - name: Initialize cbdinocluster
+        env:
+          GITHUB_TOKEN: ${{ secrets.CBCI_GHCR_TOKEN || github.token }}
+        run: cbdinocluster -v init --auto
+
+      - name: Create cluster
+        env:
+          SERVER_VERSION: ${{ matrix.server_version }}
+        run: |
+          set -euo pipefail
+          def=$(python "$CORE/gha.py" cbdino-config "$RUNNER_TEMP" --server-version "${SERVER_VERSION}")
+          cat "${def}"
+          id=$(cbdinocluster -v alloc --def-file "${def}")
+          echo "CBDC_ID=${id}" >> "$GITHUB_ENV"
+          ip=$(cbdinocluster -v ip "${id}")
+          echo "CBCI_TEST_HOST=${ip}" >> "$GITHUB_ENV"
+          echo "cluster ${id} at ${ip}"
+
+      # What Jenkins does on its cbdyncluster: the test bucket (flush on, replicas), sample
+      # buckets, a `default` admin user, primary indexes, then developer preview, which
+      # changes index behavior and so comes last.
+      - name: Prepare cluster
+        env:
+          BUCKETS: ${{ matrix.buckets }}
+          SAMPLE_BUCKETS: ${{ matrix.sample_buckets }}
+          NUM_REPLICAS: ${{ matrix.num_replicas }}
+          DEVELOPER_PREVIEW: ${{ matrix.developer_preview }}
+        run: |
+          set -euo pipefail
+          mgmt="http://${CBCI_TEST_HOST}:8091"
+          for b in ${BUCKETS}; do
+            cbdinocluster -v buckets add "${CBDC_ID}" "${b}" --ram-quota-mb 256 \
+              --flush-enabled --num-replicas "${NUM_REPLICAS}"
+          done
+          for s in ${SAMPLE_BUCKETS}; do
+            cbdinocluster -v buckets load-sample "${CBDC_ID}" "${s}" \
+              || echo "::warning::sample bucket ${s} did not load"
+          done
+          curl -fsS -X PUT -u Administrator:password \
+            -d name=default -d roles=admin -d password=password \
+            "${mgmt}/settings/rbac/users/local/default"
+          for b in ${BUCKETS} ${SAMPLE_BUCKETS}; do
+            ok=
+            for _ in 1 2 3 4 5; do
+              if cbdinocluster query "${CBDC_ID}" "CREATE PRIMARY INDEX ON \`${b}\` USING GSI"; then
+                ok=1; break
+              fi
+              sleep 10
+            done
+            [[ -n "${ok}" ]] || echo "::warning::no primary index on ${b}"
+          done
+          if [[ "${DEVELOPER_PREVIEW}" == "true" ]]; then
+            curl -fsS -X POST -u Administrator:password -d enabled=true "${mgmt}/settings/developerPreview"
+          fi
+
+      - name: Test
+        id: test
+        run: bash "$CORE/tasks.sh" test
+
+      - name: Collect cluster logs
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cbcollect"
+          cbdinocluster -v collect-logs "${CBDC_ID}" "$RUNNER_TEMP/cbcollect"
+
+      - name: Upload cluster logs
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: cbcollect-${{ env.CELL }}
+          path: ${{ runner.temp }}/cbcollect
+          retention-days: 7
+
+      - name: Remove cluster
+        if: ${{ always() && env.CBDC_ID != '' }}
+        run: cbdinocluster -v remove "${CBDC_ID}"
+
+      - name: Upload junit
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-${{ env.CELL }}
+          path: junit/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-integration-${{ env.CELL }}
+          path: logs/
+          retention-days: 3
+          if-no-files-found: warn
