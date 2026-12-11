@@ -109,7 +109,11 @@ jobs:
     name: plan
     runs-on: ubuntu-24.04
     needs: build
-    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.build.result) }}
+    # A failed validate cell still fails the run, but does not stop the tests when every
+    # wheel was built.
+    if: >-
+      ${{ !cancelled() && (contains(fromJSON('["success", "skipped"]'), needs.build.result)
+      || needs.build.outputs.wheels_built == 'true') }}
     outputs:
       test_matrix: ${{ steps.matrix.outputs.test_matrix }}
       has_test: ${{ steps.matrix.outputs.has_test }}
