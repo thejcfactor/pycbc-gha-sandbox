@@ -1,0 +1,753 @@
+name: publish
+
+# Release: build once -> collect + check -> (mock tests, integration) -> TestPyPI -> verify
+# -> PyPI -> verify, then the GitHub release (which creates the tag), the API docs and the
+# debug symbols + build-info record. Every upload is of the one checked set from `collect`.
+#
+# Given wheels_run_id, that build_wheels run (an is_release build of `sha` at `version`) is
+# published instead of building again. is_dry_run runs every job up to its upload, push or
+# release and logs what it would have done; verify is skipped, as nothing was uploaded.
+#
+# Uploads use trusted publishing (OIDC). TestPyPI uploads from the `test-pypi` environment
+# (no reviewers). PyPI uploads from the `publish` environment, whose required reviewers are
+# the "Publish to PyPI?" approval; a dry run attaches no environment, so it needs no
+# approval. A failed verify parks the run on a `proceed after ...` job, also in `publish`,
+# which is the "proceed anyway?" decision. S3 uploads assume the SDK_GHA role.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "The 40-character SDK commit to release."
+        required: true
+        type: string
+      version:
+        description: "Release version, x.y.z[-(alpha|beta|rc|dev|post)N]."
+        required: true
+        type: string
+      wheels_run_id:
+        description: "Publish this is_release build_wheels run of sha instead of building. Blank = build now."
+        required: false
+        default: ""
+        type: string
+      publish_target:
+        description: "Which index(es) to publish to. test_pypi alone also skips the docs, symbols and release."
+        required: true
+        default: "both"
+        type: choice
+        options: [both, pypi, test_pypi]
+      is_dry_run:
+        description: "Run everything up to each upload and log it instead."
+        required: false
+        default: true
+        type: boolean
+      run_tests:
+        description: "Run the mock tests on the wheels before publishing."
+        required: false
+        default: true
+        type: boolean
+      run_integration:
+        description: "Run the integration tests on the wheels before publishing."
+        required: false
+        default: false
+        type: boolean
+      skip_validation:
+        description: "Skip verify_release after each upload."
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "Create the GitHub release, and with it the tag, after PyPI."
+        required: false
+        default: true
+        type: boolean
+      upload_debug_symbols:
+        description: "Upload debug symbols even when they do not cover every python (non-abi3)."
+        required: false
+        default: false
+        type: boolean
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha)."
+        required: false
+        default: "python-gha-migration"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "python/ci_scripts_v2"
+        type: string
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  # Reading another run's artifacts (wheels_run_id) goes through the API.
+  actions: read
+
+# Never cancel a release part way through.
+concurrency:
+  group: publish-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  CBCI_PROJECT_TYPE: OPERATIONAL
+  CORE: ${{ github.workspace }}/core
+  SDK: ${{ github.workspace }}/sdk
+  CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+  CBCI_DEFAULT_PYTHON: "3.11"
+  CBCI_REPO: ${{ inputs.cbci_repo }}
+  CBCI_REF: ${{ inputs.cbci_ref }}
+  CBCI_PATH: ${{ inputs.cbci_path }}
+  CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+  CBCI_IS_RELEASE: "true"
+  CBCI_SHA: ${{ inputs.sha }}
+  CBCI_VERSION: ${{ inputs.version }}
+  CBCI_PUBLISH_TARGET: ${{ inputs.publish_target }}
+  CBCI_PUBLISH_DRY_RUN: ${{ inputs.is_dry_run && 'true' || 'false' }}
+  WHEELS_RUN_ID: ${{ inputs.wheels_run_id || github.run_id }}
+  PACKAGE: couchbase
+
+jobs:
+  setup:
+    name: setup (${{ inputs.version }}${{ inputs.is_dry_run && ', dry run' || '' }})
+    runs-on: ubuntu-24.04
+    outputs:
+      publish_config: ${{ steps.config.outputs.publish_config }}
+      release_version: ${{ steps.config.outputs.release_version }}
+      prerelease: ${{ steps.config.outputs.prerelease }}
+    steps:
+      - name: Stage CI core
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${CBCI_REPO}/${CBCI_REF}/${CBCI_PATH}"
+          echo "CI core from ${base}"
+          curl -fsSL "${base}/bootstrap.sh" -o "${RUNNER_TEMP}/bootstrap.sh"
+          CBCI_BASE_URL="$base" CBCI_DEST="$CORE" bash "${RUNNER_TEMP}/bootstrap.sh"
+
+      - name: Record core digests
+        working-directory: core
+        run: |
+          set -euo pipefail
+          sha256sum ./* > "${RUNNER_TEMP}/SHA256SUMS"
+          mv "${RUNNER_TEMP}/SHA256SUMS" SHA256SUMS
+
+      - name: Upload core
+        uses: actions/upload-artifact@v7
+        with:
+          name: cbci-core-publish
+          path: core/
+          retention-days: 30
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.CBCI_DEFAULT_PYTHON }}
+
+      - name: Install engine deps
+        run: python -m pip install --upgrade pip pyyaml
+
+      - name: Validate input
+        run: python "$CORE/gha.py" validate-input publish
+
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Publish config
+        id: config
+        run: |
+          set -euo pipefail
+          python "$CORE/gha.py" publish-config > publish.json
+          jq . publish.json
+          {
+            echo "publish_config=$(jq -c .publish_config publish.json)"
+            echo "release_version=$(jq -r .publish_config.release_version publish.json)"
+            echo "prerelease=$(jq -r .publish_config.prerelease publish.json)"
+          } >> "$GITHUB_OUTPUT"
+
+      # The release creates the tag; one already on another commit would mean the version
+      # was cut from something else.
+      - name: Check tag
+        env:
+          TAG: ${{ steps.config.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          if tagged=$(git -C sdk rev-parse -q --verify "refs/tags/${TAG}^{commit}"); then
+            [ "${tagged}" = "${CBCI_SHA}" ] \
+              || { echo "::error::tag ${TAG} already exists on ${tagged}, not ${CBCI_SHA}"; exit 1; }
+            echo "tag ${TAG} already on ${CBCI_SHA}; the release will use it"
+          else
+            echo "tag ${TAG} does not exist yet"
+          fi
+
+      - name: Summary
+        env:
+          PUBLISH_JSON_INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Publish ${CBCI_VERSION} ($(jq -r .publish_config.release_version publish.json))"
+            [ "${CBCI_PUBLISH_DRY_RUN}" = true ] && echo "**Dry run**: nothing is uploaded, pushed or released."
+            echo "| setting | value |"
+            echo "| --- | --- |"
+            echo "| SDK | \`${CBCI_SHA}\` |"
+            echo "| wheels | run ${WHEELS_RUN_ID} |"
+            echo "| CI core | \`${CBCI_REPO}@${CBCI_REF}/${CBCI_PATH}\` |"
+            jq -r '.publish_config | to_entries[] | "| `\(.key)` | \(.value) |"' publish.json
+            jq -r 'to_entries[] | select(.value != "" and .value != null)
+              | "| input `\(.key)` | \(.value | tostring) |"' <<<"${PUBLISH_JSON_INPUTS}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: build_wheels
+    needs: setup
+    if: ${{ !inputs.wheels_run_id }}
+    uses: ./.github/workflows/build_wheels.yml
+    with:
+      cbci_repo: ${{ inputs.cbci_repo }}
+      cbci_ref: ${{ inputs.cbci_ref }}
+      cbci_path: ${{ inputs.cbci_path }}
+      sdk_ref: ${{ inputs.sha }}
+      install_types: wheel
+      is_release: true
+      version: ${{ inputs.version }}
+      config_override: ${{ inputs.config_override }}
+
+  # The set every later job uploads: the build's wheels and sdist, checked once here.
+  collect:
+    name: collect and check
+    runs-on: ubuntu-24.04
+    needs: [setup, build]
+    if: ${{ !cancelled() && needs.setup.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.build.result) }}
+    outputs:
+      docs_wheel: ${{ steps.check.outputs.docs_wheel }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core-publish
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - name: Enable core scripts
+        run: chmod +x "$CORE/tasks.sh"
+
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download plan
+        uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: plan
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Download wheels
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: sdk/dist
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Download sdist
+        uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: sdk/dist
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.CBCI_DEFAULT_PYTHON }}
+
+      - name: Install engine deps
+        run: python -m pip install --upgrade pip pyyaml
+
+      # The run must be this sha at this version, with one wheel per build cell.
+      - name: Check the build
+        id: check
+        env:
+          RELEASE_VERSION: ${{ needs.setup.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          built_sha=$(cat plan/sdk_sha)
+          [ "${built_sha}" = "${CBCI_SHA}" ] \
+            || { echo "::error::run ${WHEELS_RUN_ID} built ${built_sha}, not ${CBCI_SHA}"; exit 1; }
+          wheels=(sdk/dist/*.whl)
+          sdists=(sdk/dist/*.tar.gz)
+          want=$(jq '.build_wheel.include | length' plan/matrices.json)
+          [ "${#wheels[@]}" -eq "${want}" ] \
+            || { echo "::error::${#wheels[@]} wheels, but the build planned ${want}"; exit 1; }
+          [ "${#sdists[@]}" -eq 1 ] || { echo "::error::expected one sdist, found ${#sdists[@]}"; exit 1; }
+          bad=0
+          for f in "${wheels[@]}"; do
+            case "$(basename "$f")" in
+              "${PACKAGE}-${RELEASE_VERSION}-"*) ;;
+              *) echo "::error::$(basename "$f") is not version ${RELEASE_VERSION}"; bad=1 ;;
+            esac
+          done
+          [ "$(basename "${sdists[0]}")" = "${PACKAGE}-${RELEASE_VERSION}.tar.gz" ] \
+            || { echo "::error::$(basename "${sdists[0]}") is not version ${RELEASE_VERSION}"; bad=1; }
+          [ "${bad}" -eq 0 ] || exit 1
+          # The docs build imports the extension, so it needs the runner's linux x86_64 wheel.
+          docs=$(jq -r --arg py "${CBCI_DEFAULT_PYTHON}" '[.build_wheel.include[]
+            | select(.platform == "linux" and .libc == "manylinux" and .arch == "x86_64"
+                     and (.abi3 or .python == $py))][0].artifact // ""' plan/matrices.json)
+          [ -n "${docs}" ] || { echo "::error::no linux x86_64 wheel for python ${CBCI_DEFAULT_PYTHON}"; exit 1; }
+          echo "docs_wheel=${docs}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release set ($(( ${#wheels[@]} + 1 )) files)"
+            for f in "${sdists[@]}" "${wheels[@]}"; do echo "- \`$(basename "$f")\`"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # CA bundle policy and twine check, on the exact bytes that will be uploaded.
+      - name: Publish check
+        run: bash "$CORE/tasks.sh" publish-check
+        env:
+          CBCI_PACKAGING_INDEX: PYPI
+          CBCI_LOG_FILE: ${{ github.workspace }}/logs/publish-check.log
+
+      - name: Upload release set
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dist
+          path: sdk/dist/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-publish-check
+          path: logs/
+          retention-days: 30
+          if-no-files-found: warn
+
+  tests:
+    name: tests
+    needs: [setup, collect]
+    if: ${{ !cancelled() && needs.collect.result == 'success' && inputs.run_tests }}
+    uses: ./.github/workflows/tests.yml
+    with:
+      wheels_run_id: ${{ inputs.wheels_run_id || github.run_id }}
+      cbci_repo: ${{ inputs.cbci_repo }}
+      cbci_ref: ${{ inputs.cbci_ref }}
+      cbci_path: ${{ inputs.cbci_path }}
+      config_override: ${{ inputs.config_override }}
+
+  integration:
+    name: integration
+    needs: [setup, collect]
+    if: ${{ !cancelled() && needs.collect.result == 'success' && inputs.run_integration }}
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    uses: ./.github/workflows/integration.yml
+    with:
+      wheels_run_id: ${{ inputs.wheels_run_id || github.run_id }}
+      cbci_repo: ${{ inputs.cbci_repo }}
+      cbci_ref: ${{ inputs.cbci_ref }}
+      cbci_path: ${{ inputs.cbci_path }}
+      config_override: ${{ inputs.config_override }}
+
+  # Built before anything is uploaded, so a broken docs build stops the release early.
+  docs:
+    name: docs
+    runs-on: ubuntu-24.04
+    needs: [setup, collect]
+    if: ${{ !cancelled() && needs.collect.result == 'success' }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core-publish
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - name: Enable core scripts
+        run: chmod +x "$CORE/tasks.sh"
+
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.collect.outputs.docs_wheel }}
+          path: sdk/wheelhouse/dist
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.CBCI_DEFAULT_PYTHON }}
+
+      - name: Install engine deps
+        run: python -m pip install --upgrade pip pyyaml
+
+      - name: Build docs
+        run: bash "$CORE/tasks.sh" docs
+        env:
+          CBCI_LOG_FILE: ${{ github.workspace }}/logs/docs.log
+
+      - name: Upload docs
+        uses: actions/upload-artifact@v7
+        with:
+          name: api-docs
+          path: sdk/sphinx/html/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-docs
+          path: logs/
+          retention-days: 30
+          if-no-files-found: warn
+
+  publish-test-pypi:
+    name: publish TestPyPI
+    runs-on: ubuntu-24.04
+    needs: [setup, collect, tests, integration, docs]
+    if: >-
+      ${{ !cancelled() && needs.collect.result == 'success' && needs.docs.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.tests.result)
+      && contains(fromJSON('["success", "skipped"]'), needs.integration.result)
+      && fromJSON(needs.setup.outputs.publish_config).publish_test_pypi }}
+    environment: ${{ !inputs.is_dry_run && 'test-pypi' || '' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Download release set
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Upload (dry run)
+        if: ${{ inputs.is_dry_run }}
+        run: |
+          echo "[dry run] would upload to https://test.pypi.org/legacy/:"
+          ls -l dist/
+
+      - name: Upload
+        if: ${{ !inputs.is_dry_run }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+
+  verify-test-pypi:
+    name: verify TestPyPI
+    needs: [setup, publish-test-pypi]
+    if: ${{ !cancelled() && needs.publish-test-pypi.result == 'success' && !inputs.is_dry_run && !inputs.skip_validation }}
+    uses: ./.github/workflows/verify_release.yml
+    with:
+      version: ${{ needs.setup.outputs.release_version }}
+      packaging_index: TEST_PYPI
+      wait_published: true
+      sdk_ref: ${{ inputs.sha }}
+      cbci_repo: ${{ inputs.cbci_repo }}
+      cbci_ref: ${{ inputs.cbci_ref }}
+      cbci_path: ${{ inputs.cbci_path }}
+      config_override: ${{ inputs.config_override }}
+
+  # Runs only when the TestPyPI verify failed, and waits on the `publish` reviewers: approving
+  # it is "proceed anyway", rejecting it stops the release before PyPI.
+  proceed-test-pypi:
+    name: proceed after failed TestPyPI verify?
+    runs-on: ubuntu-24.04
+    needs: [verify-test-pypi]
+    if: ${{ !cancelled() && needs.verify-test-pypi.result == 'failure' }}
+    environment: publish
+    steps:
+      - run: echo "::warning::TestPyPI verify failed; a reviewer approved continuing to PyPI."
+
+  # TestPyPI, when enabled, must have been published and verified, or its verify skipped, or
+  # its failure approved.
+  publish-pypi:
+    name: publish PyPI
+    runs-on: ubuntu-24.04
+    needs: [setup, collect, tests, integration, docs, publish-test-pypi, verify-test-pypi, proceed-test-pypi]
+    if: >-
+      ${{ !cancelled() && needs.collect.result == 'success' && needs.docs.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.tests.result)
+      && contains(fromJSON('["success", "skipped"]'), needs.integration.result)
+      && fromJSON(needs.setup.outputs.publish_config).publish_pypi
+      && (!fromJSON(needs.setup.outputs.publish_config).publish_test_pypi
+          || (needs.publish-test-pypi.result == 'success'
+              && (contains(fromJSON('["success", "skipped"]'), needs.verify-test-pypi.result)
+                  || needs.proceed-test-pypi.result == 'success'))) }}
+    environment: ${{ !inputs.is_dry_run && 'publish' || '' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Download release set
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Upload (dry run)
+        if: ${{ inputs.is_dry_run }}
+        run: |
+          echo "[dry run] would upload to https://upload.pypi.org/legacy/:"
+          ls -l dist/
+
+      - name: Upload
+        if: ${{ !inputs.is_dry_run }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  verify-pypi:
+    name: verify PyPI
+    needs: [setup, publish-pypi]
+    if: ${{ !cancelled() && needs.publish-pypi.result == 'success' && !inputs.is_dry_run && !inputs.skip_validation }}
+    uses: ./.github/workflows/verify_release.yml
+    with:
+      version: ${{ needs.setup.outputs.release_version }}
+      packaging_index: PYPI
+      wait_published: true
+      sdk_ref: ${{ inputs.sha }}
+      cbci_repo: ${{ inputs.cbci_repo }}
+      cbci_ref: ${{ inputs.cbci_ref }}
+      cbci_path: ${{ inputs.cbci_path }}
+      config_override: ${{ inputs.config_override }}
+
+  # Same decision after the PyPI verify. The files are public by now either way; this
+  # decides whether the release, docs and snapshots follow.
+  proceed-pypi:
+    name: proceed after failed PyPI verify?
+    runs-on: ubuntu-24.04
+    needs: [verify-pypi]
+    if: ${{ !cancelled() && needs.verify-pypi.result == 'failure' }}
+    environment: publish
+    steps:
+      - run: echo "::warning::PyPI verify failed; a reviewer approved the post-publish steps."
+
+  # Once the wheels are on PyPI and verified (or the verify skipped, or its failure approved).
+  # The release creates the tag at sha when it does not exist.
+  release:
+    name: GitHub release
+    runs-on: ubuntu-24.04
+    needs: [setup, publish-pypi, verify-pypi, proceed-pypi]
+    if: >-
+      ${{ !cancelled() && needs.publish-pypi.result == 'success'
+      && (contains(fromJSON('["success", "skipped"]'), needs.verify-pypi.result) || needs.proceed-pypi.result == 'success')
+      && inputs.create_release }}
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.setup.outputs.release_version }}
+      PRERELEASE: ${{ needs.setup.outputs.prerelease }}
+    steps:
+      - name: Create release
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "release ${TAG} already exists, nothing to do"
+            exit 0
+          fi
+          args=("${TAG}" --title "${TAG}" --notes "Release of client version ${TAG}")
+          [ "${PRERELEASE}" = true ] && args+=(--prerelease)
+          if tagged=$(gh api "repos/${GH_REPO}/commits/${TAG}" --jq .sha 2>/dev/null); then
+            [ "${tagged}" = "${CBCI_SHA}" ] \
+              || { echo "::error::tag ${TAG} is on ${tagged}, not ${CBCI_SHA}"; exit 1; }
+            args+=(--verify-tag)
+          else
+            args+=(--target "${CBCI_SHA}")
+          fi
+          if [ "${CBCI_PUBLISH_DRY_RUN}" = true ]; then
+            echo "[dry run] would run: gh release create ${args[*]}"
+            exit 0
+          fi
+          gh release create "${args[@]}"
+
+  # A failure here leaves the release itself intact; rerun this job to repair it.
+  publish-api-docs:
+    name: publish API docs
+    runs-on: ubuntu-24.04
+    needs: [setup, publish-pypi, verify-pypi, proceed-pypi]
+    if: >-
+      ${{ !cancelled() && needs.publish-pypi.result == 'success'
+      && (contains(fromJSON('["success", "skipped"]'), needs.verify-pypi.result) || needs.proceed-pypi.result == 'success')
+      && fromJSON(needs.setup.outputs.publish_config).publish_api_docs
+      && needs.setup.outputs.prerelease != 'true' }}
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      DEST: s3://docs.couchbase.com/sdk-api/couchbase-python-client-${{ needs.setup.outputs.release_version }}/
+    steps:
+      - name: Download docs
+        uses: actions/download-artifact@v8
+        with:
+          name: api-docs
+          path: html
+
+      - name: Upload (dry run)
+        if: ${{ inputs.is_dry_run }}
+        run: echo "[dry run] would upload $(find html -type f | wc -l) file(s) to ${DEST}"
+
+      - name: AWS credentials
+        if: ${{ !inputs.is_dry_run }}
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::786014483886:role/SDK_GHA
+          aws-region: us-west-1
+
+      - name: Upload
+        if: ${{ !inputs.is_dry_run }}
+        run: aws s3 cp --recursive --no-progress html/ "${DEST}"
+
+  # Debug symbols and the build-info record to the public snapshots bucket. A failure here
+  # leaves the release itself intact; rerun this job to repair it.
+  publish-snapshots:
+    name: publish debug symbols and build-info
+    runs-on: ubuntu-24.04
+    needs: [setup, publish-pypi, verify-pypi, proceed-pypi]
+    if: >-
+      ${{ !cancelled() && needs.publish-pypi.result == 'success'
+      && (contains(fromJSON('["success", "skipped"]'), needs.verify-pypi.result) || needs.proceed-pypi.result == 'success') }}
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      PREFIX: python/v${{ needs.setup.outputs.release_version }}
+      BUCKET: sdk-snapshots.couchbase.com
+      RELEASE_VERSION: ${{ needs.setup.outputs.release_version }}
+      UPLOAD_DEBUG_SYMBOLS: ${{ inputs.upload_debug_symbols }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core-publish
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      # A build with no debug artifacts at all is not an error.
+      - name: Download debug artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: debug-*
+          merge-multiple: true
+          path: dist_debug
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Download build-info
+        uses: actions/download-artifact@v8
+        with:
+          pattern: build-info-*
+          merge-multiple: true
+          path: build-info
+          run-id: ${{ env.WHEELS_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      # Symbols cover every python only under abi3; otherwise they go up on request.
+      - name: Select uploads
+        id: select
+        run: |
+          set -euo pipefail
+          mkdir -p dist_debug build-info upload/debug upload/info
+          mapfile -t debug < <(find dist_debug -maxdepth 1 -type f -printf '%f\n' | sort)
+          if [ "${#debug[@]}" -eq 0 ]; then
+            echo "no debug artifacts in run ${WHEELS_RUN_ID}"
+          elif printf '%s\n' "${debug[@]}" | grep -q -- '-abi3-' || [ "${UPLOAD_DEBUG_SYMBOLS}" = true ]; then
+            for f in "${debug[@]}"; do cp "dist_debug/$f" upload/debug/; done
+            echo "uploading ${#debug[@]} debug artifact(s)"
+          else
+            echo "non-abi3 build: ${#debug[@]} debug artifact(s) not published (upload_debug_symbols=true to publish)"
+          fi
+          archive="build-info-${RELEASE_VERSION}.zip"
+          CBCI_VERSION="${RELEASE_VERSION}" bash "$CORE/tasks.sh" build-info-pack build-info "upload/info/${archive}"
+          unzip -l "upload/info/${archive}"
+
+      - name: Upload (dry run)
+        if: ${{ inputs.is_dry_run }}
+        run: |
+          set -euo pipefail
+          for f in upload/debug/* upload/info/*; do
+            [ -f "$f" ] || continue
+            dir=$([ "$(basename "$(dirname "$f")")" = debug ] && echo "${PREFIX}/debug" || echo "${PREFIX}")
+            echo "[dry run] would upload $(basename "$f") to s3://${BUCKET}/${dir}/"
+          done
+
+      - name: AWS credentials
+        if: ${{ !inputs.is_dry_run }}
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::786014483886:role/SDK_GHA
+          aws-region: us-east-1
+
+      # Read back over HTTPS by size: a partial PUT still answers 200.
+      - name: Upload and verify
+        if: ${{ !inputs.is_dry_run }}
+        run: |
+          set -euo pipefail
+          bad=0
+          for f in upload/debug/* upload/info/*; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            dir=$([ "$(basename "$(dirname "$f")")" = debug ] && echo "${PREFIX}/debug" || echo "${PREFIX}")
+            aws s3 cp --no-progress --acl public-read "$f" "s3://${BUCKET}/${dir}/${name}"
+            url="https://${BUCKET}/${dir}/${name//+/%2B}"
+            got=$(curl -sfI "$url" | tr -d '\r' | awk 'tolower($1) == "content-length:" { print $2 }' || true)
+            want=$(stat -c %s "$f")
+            if [ "${got}" != "${want}" ]; then
+              echo "::error::${url} published=${got:-MISSING} local=${want}"
+              bad=1
+            fi
+          done
+          exit "${bad}"

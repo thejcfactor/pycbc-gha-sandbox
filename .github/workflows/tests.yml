@@ -63,6 +63,61 @@ on:
         type: choice
         options: [auto, scheduled, all, couchbase, acouchbase, txcouchbase]
 
+  # publish.yml calls this with wheels_run_id set to its own run, so the tests run against
+  # the exact wheels it will upload. Same inputs as dispatch.
+  workflow_call:
+    inputs:
+      wheels_run_id:
+        description: "Test this run's wheels instead of building. Blank = build now."
+        required: false
+        default: ""
+        type: string
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "python-gha-migration"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "python/ci_scripts_v2"
+        type: string
+      sdk_ref:
+        description: "SDK ref to build and test (branch/tag/sha). Blank = the dispatch ref. Ignored with wheels_run_id."
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Narrow to these platforms (linux, alpine, macos, windows). Blank = config."
+        required: false
+        default: ""
+        type: string
+      arches:
+        description: "Narrow to these arches (x86_64, arm64). Blank = config."
+        required: false
+        default: ""
+        type: string
+      python_versions:
+        description: "Narrow to these pythons, e.g. 3.10,3.14. Blank = config."
+        required: false
+        default: ""
+        type: string
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+      test_api:
+        description: "auto = couchbase on every cell, plus acouchbase/txcouchbase on one linux cell (4.7+ test tree). Or scheduled, all, or one API."
+        required: false
+        default: "auto"
+        type: string
+
 permissions:
   contents: read
   # Downloading another run's artifacts (wheels_run_id) goes through the API.

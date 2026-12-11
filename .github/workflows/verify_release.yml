@@ -1,0 +1,375 @@
+name: verify_release
+
+# Installs a PUBLISHED release from PyPI or TestPyPI on every supported (platform, arch,
+# python) and smoke-tests it: what a user gets from `pip install`, not what this repo built.
+# Wheels only by default: a cell with no matching wheel fails rather than compiling the
+# sdist. install_type=sdist opts into the reverse, building the published sdist on each
+# runner (needs the runner's own toolchain; not part of the normal release check). macOS
+# runs only the lowest and highest python, as build_wheels' validate does. The
+# matrix is the ci-config support matrix of the release's own commit (sdk_ref, default the
+# version's tag). publish.yml calls this after each upload; dispatch it to re-check any
+# release already on an index.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published version, e.g. 4.8.0 or 4.8.0rc1 (4.8.0-rc1 also accepted)."
+        required: true
+        type: string
+      packaging_index:
+        description: "Index to install from."
+        required: true
+        default: "PYPI"
+        type: choice
+        options: [PYPI, TEST_PYPI]
+      install_type:
+        description: "wheel = published wheels only (the release check). sdist = build the published sdist on each runner."
+        required: false
+        default: "wheel"
+        type: choice
+        options: [wheel, sdist]
+      wait_published:
+        description: "First wait until the index lists every file of this run's release-dist artifact (publish.yml sets this)."
+        required: false
+        default: false
+        type: boolean
+      sdk_ref:
+        description: "SDK commit whose support matrix to verify (tag/sha). Blank = the version's tag."
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Narrow to these platforms (linux, alpine, macos, windows). Blank = config."
+        required: false
+        default: ""
+        type: string
+      arches:
+        description: "Narrow to these arches (x86_64, arm64). Blank = config."
+        required: false
+        default: ""
+        type: string
+      python_versions:
+        description: "Narrow to these pythons, e.g. 3.10,3.14. Blank = config."
+        required: false
+        default: ""
+        type: string
+      kv_smoke:
+        description: "Also round-trip a document against GoCAVES."
+        required: false
+        default: true
+        type: boolean
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "python-gha-migration"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "python/ci_scripts_v2"
+        type: string
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+
+  workflow_call:
+    inputs:
+      version:
+        description: "Published version, e.g. 4.8.0 or 4.8.0rc1 (4.8.0-rc1 also accepted)."
+        required: true
+        type: string
+      packaging_index:
+        description: "Index to install from: PYPI or TEST_PYPI."
+        required: true
+        type: string
+      install_type:
+        description: "wheel = published wheels only (the release check). sdist = build the published sdist on each runner."
+        required: false
+        default: "wheel"
+        type: string
+      wait_published:
+        description: "First wait until the index lists every file of this run's release-dist artifact (publish.yml sets this)."
+        required: false
+        default: false
+        type: boolean
+      sdk_ref:
+        description: "SDK commit whose support matrix to verify (tag/sha). Blank = the version's tag."
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Narrow to these platforms (linux, alpine, macos, windows). Blank = config."
+        required: false
+        default: ""
+        type: string
+      arches:
+        description: "Narrow to these arches (x86_64, arm64). Blank = config."
+        required: false
+        default: ""
+        type: string
+      python_versions:
+        description: "Narrow to these pythons, e.g. 3.10,3.14. Blank = config."
+        required: false
+        default: ""
+        type: string
+      kv_smoke:
+        description: "Also round-trip a document against GoCAVES."
+        required: false
+        default: true
+        type: boolean
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "python-gha-migration"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "python/ci_scripts_v2"
+        type: string
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CBCI_PROJECT_TYPE: OPERATIONAL
+  CORE: ${{ github.workspace }}/core
+  SDK: ${{ github.workspace }}/sdk
+  CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+  CBCI_DEFAULT_PYTHON: "3.11"
+  PLATFORMS: ${{ inputs.platforms }}
+  ARCHES: ${{ inputs.arches }}
+  PYTHON_VERSIONS: ${{ inputs.python_versions }}
+  # An index install goes by package name, so one install type per run covers it.
+  INSTALL_TYPES: ${{ inputs.install_type || 'wheel' }}
+  CBCI_INSTALL_TYPE: ${{ inputs.install_type || 'wheel' }}
+  CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+  CBCI_PACKAGING_INDEX: ${{ inputs.packaging_index }}
+  # publish.yml calls this once per index in one run, so names carry the index.
+  NAME_SUFFIX: ${{ inputs.packaging_index }}
+
+jobs:
+  plan:
+    name: plan (${{ inputs.packaging_index }} ${{ inputs.version }})
+    runs-on: ubuntu-24.04
+    outputs:
+      verify_matrix: ${{ steps.matrix.outputs.verify_matrix }}
+      has_verify: ${{ steps.matrix.outputs.has_verify }}
+      sdk_sha: ${{ steps.sdk.outputs.sha }}
+      release_version: ${{ steps.version.outputs.release_version }}
+    steps:
+      - name: Stage CI core
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${CBCI_REPO}/${CBCI_REF}/${CBCI_PATH}"
+          echo "CI core from ${base}"
+          curl -fsSL "${base}/bootstrap.sh" -o "${RUNNER_TEMP}/bootstrap.sh"
+          CBCI_BASE_URL="$base" CBCI_DEST="$CORE" bash "${RUNNER_TEMP}/bootstrap.sh"
+        env:
+          CBCI_REPO: ${{ inputs.cbci_repo }}
+          CBCI_REF: ${{ inputs.cbci_ref }}
+          CBCI_PATH: ${{ inputs.cbci_path }}
+
+      - name: Record core digests
+        working-directory: core
+        run: |
+          set -euo pipefail
+          sha256sum ./* > "${RUNNER_TEMP}/SHA256SUMS"
+          mv "${RUNNER_TEMP}/SHA256SUMS" SHA256SUMS
+
+      - name: Upload core
+        uses: actions/upload-artifact@v7
+        with:
+          name: cbci-core-verify-${{ env.NAME_SUFFIX }}
+          path: core/
+          retention-days: 3
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.CBCI_DEFAULT_PYTHON }}
+
+      - name: Install engine deps
+        run: python -m pip install --upgrade pip pyyaml
+
+      # The PEP 440 form is both what pip resolves and the tag name.
+      - name: Release version
+        id: version
+        run: |
+          set -euo pipefail
+          facts=$(python "$CORE/gha.py" release-version)
+          echo "${facts}"
+          echo "release_version=$(jq -r .release_version <<<"${facts}")" >> "$GITHUB_OUTPUT"
+        env:
+          CBCI_VERSION: ${{ inputs.version }}
+
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ inputs.sdk_ref || steps.version.outputs.release_version }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve SDK sha
+        id: sdk
+        run: echo "sha=$(git -C sdk rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Validate input
+        run: python "$CORE/gha.py" validate-input verify_release
+        env:
+          CBCI_VERSION: ${{ steps.version.outputs.release_version }}
+          CBCI_SHA: ${{ steps.sdk.outputs.sha }}
+
+      - name: Validate config
+        run: python "$CORE/engine.py" validate-config
+
+      - name: Build matrix
+        id: matrix
+        env:
+          VERSION: ${{ steps.version.outputs.release_version }}
+          SDK_REF: ${{ inputs.sdk_ref || steps.version.outputs.release_version }}
+          SDK_SHA: ${{ steps.sdk.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python "$CORE/gha.py" verify-matrix > verify.json
+          jq . verify.json
+          {
+            echo "### Verify ${VERSION} from ${CBCI_PACKAGING_INDEX} (${CBCI_INSTALL_TYPE} only)"
+            echo "Support matrix of \`${SDK_REF}\` (\`${SDK_SHA}\`), $(jq '.include | length' verify.json) cells."
+            echo
+            echo "| platform | libc | arch | python | runner |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '.include[] | "| \(.platform) | \(.libc // "") | \(.arch) | \(.python) | \(.os) |"' verify.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "verify_matrix=$(jq -c '{include: .include}' verify.json)"
+            echo "has_verify=$(jq -c '.has_verify' verify.json)"
+          } >> "$GITHUB_OUTPUT"
+
+      # PyPI can take a minute or more to list a release after the upload returns. One wait
+      # here keeps every cell from spending its own retry budget on it. Passing proves only
+      # that this runner sees a fresh page; each cell still retries on its own. A timeout
+      # warns rather than fails, since the cells' own retries may still succeed.
+      - name: Download release set
+        if: ${{ inputs.wait_published }}
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: sdk/dist
+
+      - name: Wait for the index
+        if: ${{ inputs.wait_published }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          CBCI_VERSION: ${{ steps.version.outputs.release_version }}
+          CBCI_PUBLISH_DRY_RUN: "false"
+        run: bash "$CORE/tasks.sh" wait-published
+
+  verify:
+    name: verify ${{ matrix.platform }} ${{ matrix.arch }} py${{ matrix.python }} ${{ matrix.install_type }}
+    runs-on: ${{ matrix.os }}
+    needs: plan
+    if: ${{ needs.plan.outputs.has_verify == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.verify_matrix) }}
+    env:
+      CBCI_VERSION: ${{ needs.plan.outputs.release_version }}
+      CBCI_VALIDATE_KV: ${{ inputs.kv_smoke && 'true' || '' }}
+      CBCI_LOG_FILE: ${{ github.workspace }}/logs/verify.log
+      LOG_NAME: logs-verify-${{ inputs.packaging_index }}-${{ matrix.install_type }}-${{ matrix.platform }}-${{ matrix.libc || 'none' }}-${{ matrix.arch }}-${{ matrix.python }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core-verify-${{ env.NAME_SUFFIX }}
+          path: core
+
+      - name: Verify core digests
+        shell: bash
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - name: Enable core scripts
+        if: runner.os != 'Windows'
+        run: chmod +x "$CORE/tasks.sh"
+
+      # Only for the project facts; the package under test comes from the index.
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        if: ${{ matrix.platform != 'alpine' }}
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+
+      - name: Install engine deps
+        if: ${{ matrix.platform != 'alpine' }}
+        run: python -m pip install --upgrade pip pyyaml
+
+      - name: Verify
+        if: ${{ matrix.platform != 'alpine' && runner.os != 'Windows' }}
+        run: bash "$CORE/tasks.sh" validate
+
+      - name: Verify (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& "$env:CORE/tasks.ps1" validate'
+
+      # Same container approach as build_wheels' alpine validate.
+      - name: Verify (alpine)
+        if: ${{ matrix.platform == 'alpine' }}
+        run: |
+          set -euo pipefail
+          pass=()
+          for v in CORE CBCI_PROJECT_TYPE CBCI_PROJECT_ROOT CBCI_DEFAULT_PYTHON PLATFORMS ARCHES \
+                   PYTHON_VERSIONS INSTALL_TYPES CBCI_CONFIG_OVERRIDE CBCI_PACKAGING_INDEX \
+                   CBCI_VERSION CBCI_INSTALL_TYPE CBCI_VALIDATE_KV CBCI_LOG_FILE; do
+            pass+=(-e "$v")
+          done
+          docker run --rm "${pass[@]}" -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            -w "$GITHUB_WORKSPACE" "python:${PY}-alpine" sh -euc '
+              apk add --no-cache bash coreutils findutils curl git >/dev/null
+              if [ "$CBCI_INSTALL_TYPE" = sdist ]; then
+                apk add --no-cache build-base cmake linux-headers openssl-dev >/dev/null
+              fi
+              git config --global --add safe.directory "*"
+              python -m pip install --root-user-action=ignore --upgrade pip pyyaml >/dev/null
+              bash "$CORE/tasks.sh" validate
+            '
+        env:
+          PY: ${{ matrix.python }}
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.LOG_NAME }}
+          path: logs/
+          retention-days: 7
+          if-no-files-found: warn
