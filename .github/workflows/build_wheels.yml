@@ -56,6 +56,11 @@ on:
         required: false
         default: false
         type: boolean
+      version:
+        description: "Release version to stamp, x.y.z[-(alpha|beta|rc|dev|post)N]. Required with is_release."
+        required: false
+        default: ""
+        type: string
       custom_image:
         description: "Build the couchbase linux images first (matches Jenkins). Off uses the stock pypa images."
         required: false
@@ -127,6 +132,11 @@ on:
         required: false
         default: false
         type: boolean
+      version:
+        description: "Release version to stamp, x.y.z[-(alpha|beta|rc|dev|post)N]. Required with is_release."
+        required: false
+        default: ""
+        type: string
       custom_image:
         description: "Build the couchbase linux images first (matches Jenkins). Off uses the stock pypa images."
         required: false
@@ -173,6 +183,8 @@ env:
   INSTALL_TYPES: ${{ inputs.install_types }}
   CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
   CBCI_IS_RELEASE: ${{ inputs.is_release && 'true' || '' }}
+  # sdist and wheel tag the checkout with it before stamping the version.
+  CBCI_VERSION: ${{ inputs.version }}
   RETENTION_DAYS: ${{ inputs.is_release && 30 || 3 }}
 
 jobs:
@@ -262,6 +274,12 @@ jobs:
 
       - name: Install engine deps
         run: python -m pip install --upgrade pip pyyaml
+
+      # A release needs a version, and is pinned to the sha resolved above.
+      - name: Validate input
+        run: python "$CORE/gha.py" validate-input build_wheels
+        env:
+          CBCI_SHA: ${{ steps.sdk.outputs.sha }}
 
       - name: Validate config
         run: python "$CORE/engine.py" validate-config
@@ -554,6 +572,15 @@ jobs:
           path: sdk/wheelhouse/dist/*.whl
           retention-days: ${{ env.RETENTION_DAYS }}
           if-no-files-found: error
+
+      # The unit's toolchain record; publish packs every unit's into one zip.
+      - name: Upload build-info
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-info-${{ matrix.artifact }}
+          path: sdk/wheelhouse/build-info/*.txt
+          retention-days: ${{ env.RETENTION_DAYS }}
+          if-no-files-found: warn
 
       # Off unless build.archive_debug_symbols says so (see config_override). A Windows
       # release keeps its .pdb regardless: rebuilding cannot reproduce its signature.
