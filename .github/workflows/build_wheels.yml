@@ -460,7 +460,17 @@ jobs:
       CBCI_BUILD_VERBOSITY: ${{ inputs.verbose && '3' || '' }}
       CBCI_VERBOSE_MAKEFILE: ${{ inputs.verbose && 'on' || '' }}
       CBCI_LOG_FILE: ${{ github.workspace }}/logs/wheel.log
+      # build-info's `build`. Called from publish or tests, these name the caller's run.
+      CBCI_BUILD_REF: "${{ github.workflow }} #${{ github.run_number }} (run ${{ github.run_id }}, attempt ${{ github.run_attempt }})"
     steps:
+      # build-info's `runner_image`. The runner sets these as variables, not in a context.
+      - name: Record runner image
+        shell: bash
+        run: |
+          if [ -n "${ImageVersion:-}" ]; then
+            echo "CBCI_BUILD_IMAGE=${ImageOS:-unknown} ${ImageVersion}" >> "$GITHUB_ENV"
+          fi
+
       - name: Download CI core
         uses: actions/download-artifact@v8
         with:
